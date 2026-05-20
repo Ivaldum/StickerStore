@@ -1,0 +1,28 @@
+# ─── Variables de entorno ─────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+
+# ─── Node / Bun ──────────────────────────────────────────────────────────
+node_modules/
+bun.lockb
+
+# ─── Build outputs ────────────────────────────────────────────────────────
+frontend/dist/
+frontend/.vite/
+
+# ─── Prisma ───────────────────────────────────────────────────────────────
+backend/prisma/migrations/dev.db
+backend/prisma/dev.db
+
+# ─── OS ───────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ─── Editores ─────────────────────────────────────────────────────────────
+.vscode/settings.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln

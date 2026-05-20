@@ -1,0 +1,55 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  products  Product[]
+  createdAt DateTime  @default(now())
+}
+
+model Product {
+  id              String      @id @default(cuid())
+  title           String
+  description     String
+  priceArs        Int         // en centavos — evita errores de punto flotante
+  categoryId      String
+  category        Category    @relation(fields: [categoryId], references: [id])
+  previewImageUrl String      // URL pública en Supabase Storage
+  filePath        String      // ruta privada en Supabase Storage
+  active          Boolean     @default(true)
+  orderItems      OrderItem[]
+  createdAt       DateTime    @default(now())
+}
+
+model Order {
+  id          String      @id @default(cuid())
+  buyerEmail  String
+  buyerName   String
+  mpPaymentId String?     @unique
+  mpStatus    String      @default("pending")
+  totalArs    Int         // suma de priceArs de los items al momento de compra
+  items       OrderItem[]
+  createdAt   DateTime    @default(now())
+}
+
+model OrderItem {
+  id              String  @id @default(cuid())
+  orderId         String
+  order           Order   @relation(fields: [orderId], references: [id])
+  productId       String
+  product         Product @relation(fields: [productId], references: [id])
+  priceAtPurchase Int     // snapshot del precio — nunca usar product.priceArs
+}

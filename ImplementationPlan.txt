@@ -1,0 +1,597 @@
+================================================================================
+  PLAN DE IMPLEMENTACIÓN — TIENDA DIGITAL DE DISEÑO GRÁFICO
+  Stack: React + Node.js + PostgreSQL + MercadoPago
+  Versión 1.0
+================================================================================
+
+
+================================================================================
+1. RESUMEN EJECUTIVO
+================================================================================
+
+Se desarrollará una tienda de comercio electrónico para la venta de diseños
+digitales (calcos, mates, ilustraciones y similares). El comprador agrega
+productos al carrito, completa su email y nombre, paga a través de MercadoPago
+Checkout Pro y recibe un link de descarga por email. No se requiere registro
+de compradores.
+
+El diseñador dispone de un panel de administración protegido por contraseña
+desde donde carga productos, los organiza por categorías y consulta el
+historial de ventas.
+
+DECISIONES DE DISEÑO TOMADAS A PROPÓSITO:
+- Descarga digital pura — sin gestión de stock ni envíos.
+- Guest checkout — el comprador no necesita crear una cuenta.
+- Un único admin — autenticación simple con JWT, sin tabla de usuarios.
+- Precios solo en ARS (pesos argentinos).
+- Carrito multi-producto — el comprador puede agregar varios ítems antes de pagar.
+- Deploy económico — Vercel (frontend) + Railway (backend + DB).
+
+
+================================================================================
+2. ARQUITECTURA DEL SISTEMA
+================================================================================
+
+STACK POR CAPA:
+  Frontend      React + Vite + Tailwind CSS        Vercel (free)
+  Backend/API   Node.js + Express + Prisma          Railway (starter)
+  Base de datos PostgreSQL                          Supabase (free)
+  Storage       Supabase Storage                    Supabase (free, 1 GB)
+  Pagos         MercadoPago Checkout Pro             SaaS externo
+  Email         Resend                              SaaS (3.000/mes free)
+
+--------------------------------------------------------------------------------
+2.1 FLUJO PRINCIPAL DE COMPRA
+--------------------------------------------------------------------------------
+
+1. El comprador navega la tienda y agrega productos al carrito (estado local
+   en React, persistido en localStorage con Zustand).
+2. Al hacer checkout ingresa nombre y email. El frontend llama a POST /checkout.
+3. El backend recibe el carrito completo, crea una preferencia multi-item en
+   MercadoPago y devuelve el init_point (URL de pago).
+4. El comprador es redirigido a MercadoPago y completa el pago.
+5. MercadoPago dispara un webhook a POST /webhooks/mercadopago con el resultado.
+6. El backend valida el webhook, crea la orden en la DB y envía un email con
+   los links de descarga (uno por producto comprado).
+7. El comprador descarga los archivos desde los links seguros (signed URLs de
+   Supabase Storage).
+
+--------------------------------------------------------------------------------
+2.2 ESTRUCTURA DE DIRECTORIOS
+--------------------------------------------------------------------------------
+
+/
+├── frontend/                   ← React + Vite
+│   ├── src/
+│   │   ├── components/
+│   │   ├── pages/
+│   │   ├── store/              ← carrito con Zustand
+│   │   └── lib/                ← cliente API, helpers
+│   └── vite.config.js
+├── backend/                    ← Node.js + Express
+│   ├── src/
+│   │   ├── routes/
+│   │   ├── middleware/
+│   │   ├── services/
+│   │   └── lib/                ← prisma, supabase, mp, resend
+│   └── prisma/
+│       └── schema.prisma
+└── README.md
+
+Monorepo simple con dos carpetas raíz, sin overhead de herramientas de
+workspace (no Turborepo, no Nx por ahora).
+
+
+================================================================================
+3. MODELO DE BASE DE DATOS
+================================================================================
+
+TABLAS:
+  categories    Agrupación de productos (calcos, mates, etc.)
+  products      Cada diseño en venta con su precio, archivo y preview
+  orders        Registro de cada compra con el ID de pago de MercadoPago
+  order_items   Líneas de cada orden (qué productos y a qué precio)
+
+--------------------------------------------------------------------------------
+3.1 SCHEMA PRISMA COMPLETO
+--------------------------------------------------------------------------------
+
+model Category {
+  id        String    @id @default(cuid())
+  name      String
+  slug      String    @unique
+  products  Product[]
+  createdAt DateTime  @default(now())
+}
+
+model Product {
+  id              String      @id @default(cuid())
+  title           String
+  description     String
+  priceArs        Int         // en centavos — evita errores de punto flotante
+  categoryId      String
+  category        Category    @relation(fields: [categoryId], references: [id])
+  previewImageUrl String      // URL pública en Supabase Storage
+  filePath        String      // ruta privada en Supabase Storage
+  active          Boolean     @default(true)
+  orderItems      OrderItem[]
+  createdAt       DateTime    @default(now())
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  buyerEmail    String
+  buyerName     String
+  mpPaymentId   String?     @unique
+  mpStatus      String      @default("pending")
+  totalArs      Int         // suma de priceArs de los items al momento de compra
+  items         OrderItem[]
+  createdAt     DateTime    @default(now())
+}
+
+model OrderItem {
+  id              String  @id @default(cuid())
+  orderId         String
+  order           Order   @relation(fields: [orderId], references: [id])
+  productId       String
+  product         Product @relation(fields: [productId], references: [id])
+  priceAtPurchase Int     // snapshot del precio — nunca usar product.priceArs
+}
+
+NOTA SOBRE PRECIOS EN CENTAVOS:
+  - $1.500 ARS se guarda como 150000 (Int).
+  - Evita errores de redondeo en operaciones matemáticas con Float.
+  - MercadoPago también trabaja internamente con valores enteros.
+  - Para mostrar al usuario: (priceArs / 100).toFixed(2)
+
+
+================================================================================
+4. BACKEND — API REST
+================================================================================
+
+--------------------------------------------------------------------------------
+4.1 ENDPOINTS PÚBLICOS (sin autenticación)
+--------------------------------------------------------------------------------
+
+GET    /products                 Listado paginado. Filtra por ?categorySlug=
+GET    /products/:id             Detalle de un producto
+GET    /categories               Todas las categorías activas
+POST   /checkout                 Recibe { cart: [{productId, quantity}], buyer: {name, email} }
+                                 Crea preferencia multi-item en MP, devuelve init_point
+POST   /webhooks/mercadopago     Recibe notificación de MP, valida firma HMAC-SHA256,
+                                 crea orden, envía email con links de descarga
+GET    /download/:orderId/:productId   Genera signed URL temporal de Supabase Storage
+                                       y redirige al archivo
+
+--------------------------------------------------------------------------------
+4.2 ENDPOINTS DEL PANEL ADMIN (requieren JWT en header Authorization: Bearer)
+--------------------------------------------------------------------------------
+
+POST   /auth/login               Valida credenciales de env vars, devuelve JWT (24h)
+
+GET    /admin/products           Lista todos los productos (incluyendo inactivos)
+POST   /admin/products           Crea producto (con imagen y archivo ya subidos)
+PUT    /admin/products/:id       Edita título, descripción, precio, categoría, estado
+DELETE /admin/products/:id       Desactiva el producto (soft delete, no borra de la DB)
+
+GET    /admin/categories         Lista categorías
+POST   /admin/categories         Crea categoría
+PUT    /admin/categories/:id     Edita categoría
+
+GET    /admin/orders             Historial de órdenes con sus items
+
+POST   /admin/upload/image       Sube imagen de preview a Supabase Storage (bucket público)
+POST   /admin/upload/file        Sube archivo de venta a Supabase Storage (bucket privado)
+
+--------------------------------------------------------------------------------
+4.3 LÓGICA DEL WEBHOOK DE MERCADOPAGO (endpoint más crítico)
+--------------------------------------------------------------------------------
+
+El orden de ejecución debe ser siempre este:
+
+1. Recibir el body RAW (antes de parsearlo como JSON) para poder verificar la firma.
+2. Verificar la firma HMAC-SHA256 con la clave secreta del webhook de MP:
+     crypto.createHmac("sha256", MP_WEBHOOK_SECRET).update(rawBody).digest("hex")
+   Si no coincide → responder 401 y no procesar nada.
+3. Parsear el body y extraer el payment_id del evento.
+4. Consultar el estado real del pago a la API de MP usando el payment_id
+   (no confiar solo en el payload del webhook).
+5. Si el estado es "approved":
+   a. Verificar si ya existe una Order con ese mpPaymentId (@unique en la DB).
+      Si ya existe → responder 200 sin procesar (idempotencia).
+   b. Crear la Order y sus OrderItems en la DB (en una transacción).
+   c. Generar un signed URL por cada producto comprado
+      (storage.from("private").createSignedUrl(filePath, 604800) → 7 días).
+   d. Enviar email al comprador con todos los links usando Resend.
+6. Responder 200 a MercadoPago.
+   IMPORTANTE: si no responde 200, MP reintenta el webhook hasta 3 veces.
+
+IDEMPOTENCIA:
+  MercadoPago puede enviar el mismo webhook más de una vez. Siempre verificar
+  si ya existe una orden con ese mpPaymentId antes de crearla. El campo
+  mpPaymentId tiene @unique en el schema para garantizarlo también a nivel DB.
+
+--------------------------------------------------------------------------------
+4.4 NOTAS DE IMPLEMENTACIÓN CLAVE
+--------------------------------------------------------------------------------
+
+- Usar el SDK oficial: npm install @mercadopago/sdk-js
+- La preferencia de pago (POST /checkout) debe incluir:
+    items: [{ title, quantity, unit_price, currency_id: "ARS" }, ...]
+    back_urls: { success, failure, pending }  ← URLs del frontend
+    notification_url: URL del webhook del backend
+    auto_return: "approved"
+- Para el admin auth, las credenciales van en variables de entorno (ADMIN_EMAIL,
+  ADMIN_PASSWORD). No se necesita tabla de usuarios en la DB.
+- El middleware de auth del admin: verificar el JWT con jsonwebtoken en cada
+  request a rutas /admin/*, excepto /auth/login.
+- El upload de archivos usa Multer (memoria) + Supabase Storage SDK.
+  No guardar archivos en el filesystem del servidor (Railway es efímero).
+
+
+================================================================================
+5. FRONTEND — REACT
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1 PÁGINAS DE LA TIENDA PÚBLICA
+--------------------------------------------------------------------------------
+
+/                        Home: hero, categorías destacadas, últimos productos
+/categoria/:slug         Grilla de productos filtrados por categoría
+/producto/:id            Detalle: preview grande, descripción, precio,
+                         botón "Agregar al carrito"
+/carrito                 Resumen del carrito con cantidades editables y total
+/checkout                Formulario de nombre + email, botón "Ir a pagar"
+                         que llama al backend y redirige a MP
+/pago/exito              Confirmación post-pago (el email con links ya fue enviado)
+/pago/error              Página de error con opción de reintentar
+
+--------------------------------------------------------------------------------
+5.2 GESTIÓN DEL CARRITO (Zustand + localStorage)
+--------------------------------------------------------------------------------
+
+El carrito se gestiona con Zustand y se persiste en localStorage para que
+no se pierda al refrescar la página.
+
+Estructura del store:
+
+// store/cart.js
+import { create } from "zustand";
+import { persist } from "zustand/middleware";
+
+const useCartStore = create(
+  persist(
+    (set, get) => ({
+      items: [],   // Array de { product: Product, quantity: number }
+
+      addItem: (product) => {
+        const existing = get().items.find(i => i.product.id === product.id);
+        if (existing) {
+          set({ items: get().items.map(i =>
+            i.product.id === product.id
+              ? { ...i, quantity: i.quantity + 1 }
+              : i
+          )});
+        } else {
+          set({ items: [...get().items, { product, quantity: 1 }] });
+        }
+      },
+
+      removeItem: (productId) =>
+        set({ items: get().items.filter(i => i.product.id !== productId) }),
+
+      updateQty: (productId, qty) =>
+        set({ items: get().items.map(i =>
+          i.product.id === productId ? { ...i, quantity: qty } : i
+        )}),
+
+      clearCart: () => set({ items: [] }),
+
+      getTotal: () =>
+        get().items.reduce((acc, i) => acc + i.product.priceArs * i.quantity, 0),
+
+      getCount: () =>
+        get().items.reduce((acc, i) => acc + i.quantity, 0),
+    }),
+    { name: "cart-storage" }
+  )
+);
+
+Payload que se envía al backend en POST /checkout:
+{
+  buyer: { name: "Juan Pérez", email: "juan@email.com" },
+  cart: [
+    { productId: "clx123", quantity: 2 },
+    { productId: "clx456", quantity: 1 }
+  ]
+}
+
+--------------------------------------------------------------------------------
+5.3 PÁGINAS DEL PANEL ADMIN
+--------------------------------------------------------------------------------
+
+/admin/login              Formulario de acceso. Guarda el JWT en localStorage.
+/admin/productos          Tabla de productos con acciones: editar, activar/
+                          desactivar, eliminar.
+/admin/productos/nuevo    Formulario: subir imagen, subir archivo, título,
+                          descripción, precio, categoría.
+/admin/productos/:id      Edición de producto existente.
+/admin/categorias         Listado y creación/edición de categorías.
+/admin/ordenes            Historial de ventas con email del comprador, total
+                          y estado de MercadoPago.
+
+PROTECCIÓN DE RUTAS ADMIN:
+  Un componente <ProtectedRoute> verifica el JWT en localStorage antes de
+  renderizar. Si el token no existe o el backend responde 401, redirige
+  automáticamente a /admin/login. El JWT tiene 24 horas de vigencia.
+
+--------------------------------------------------------------------------------
+5.4 LIBRERÍAS DE UI RECOMENDADAS
+--------------------------------------------------------------------------------
+
+  shadcn/ui          Componentes accesibles sin overhead de librería completa
+  Zustand            Estado del carrito (ver sección 5.2)
+  TanStack Query     Fetching, loading states y cache de datos del servidor
+  React Hook Form    Manejo de formularios sin boilerplate
+  Zod                Validación de esquemas (se integra con React Hook Form)
+  React Router v6    Navegación y rutas protegidas
+
+
+================================================================================
+6. PLAN DE IMPLEMENTACIÓN — FASES
+================================================================================
+
+--------------------------------------------------------------------------------
+FASE 1 — Setup del proyecto
+Días 1-2 | Duración estimada: 2 días
+--------------------------------------------------------------------------------
+
+TAREAS:
+- Inicializar frontend:
+    npm create vite@latest frontend -- --template react
+    Instalar: tailwindcss, react-router-dom, zustand, @tanstack/react-query,
+              react-hook-form, zod, shadcn/ui
+- Inicializar backend:
+    npm init -y
+    Instalar: express, @prisma/client, prisma, cors, dotenv, jsonwebtoken,
+              multer, @mercadopago/sdk-js, @supabase/supabase-js, resend,
+              crypto (nativo de Node)
+- Crear proyecto en Supabase:
+    - Base de datos PostgreSQL
+    - Bucket "previews" (público) para imágenes de productos
+    - Bucket "files" (privado) para archivos de venta
+- Crear archivo .env.example con todas las variables necesarias documentadas
+- Subir el monorepo a GitHub con .gitignore correcto
+- Crear proyecto en Railway y conectar el repo (branch: main, directorio: backend/)
+- Crear proyecto en Vercel y conectar el repo (branch: main, directorio: frontend/)
+
+VARIABLES DE ENTORNO:
+
+# Backend (.env)
+DATABASE_URL=           # PostgreSQL connection string de Supabase
+SUPABASE_URL=           # URL del proyecto Supabase
+SUPABASE_SERVICE_KEY=   # Service role key (nunca exponer la pública)
+JWT_SECRET=             # String aleatorio largo (mínimo 32 caracteres)
+ADMIN_EMAIL=            # Email del administrador
+ADMIN_PASSWORD=         # Contraseña del administrador
+MP_ACCESS_TOKEN=        # Access token de MercadoPago
+MP_WEBHOOK_SECRET=      # Clave para verificar firma de webhooks de MP
+RESEND_API_KEY=         # API key de Resend
+FRONTEND_URL=           # URL del frontend (para back_urls de MercadoPago)
+PORT=3001
+
+# Frontend (.env)
+VITE_API_URL=           # URL del backend
+
+--------------------------------------------------------------------------------
+FASE 2 — Base de datos y modelos
+Días 2-3 | Duración estimada: 1 día
+--------------------------------------------------------------------------------
+
+TAREAS:
+- Escribir el schema.prisma completo (ver sección 3.1)
+- Correr: npx prisma migrate dev --name init
+- Crear script de seed (prisma/seed.js) con categorías y productos de ejemplo
+  para poder trabajar en desarrollo sin datos reales
+- Configurar el cliente de Supabase en el backend con la service role key
+- Agregar endpoint GET /health que devuelva { status: "ok" } para verificar
+  que el servidor y la DB están conectados
+- Verificar la conexión desde Railway con un request real al /health
+
+--------------------------------------------------------------------------------
+FASE 3 — Backend: API REST completa
+Días 3-7 | Duración estimada: 5 días
+--------------------------------------------------------------------------------
+
+ORDEN DE DESARROLLO (cada paso depende del anterior):
+
+1. Auth del admin (POST /auth/login)
+   → Base de todo el panel. Sin esto no se puede probar nada del admin.
+
+2. CRUD de categorías (GET, POST, PUT /admin/categories)
+   → Necesario para poder asignar categoría al crear productos.
+
+3. Upload de archivos (POST /admin/upload/image y /file)
+   → Multer recibe el archivo en memoria, Supabase SDK lo sube al bucket correcto.
+   → Devolver la URL pública (imagen) o el path privado (archivo de venta).
+
+4. CRUD de productos (GET, POST, PUT, DELETE /admin/products)
+   → Usa las URLs/paths del paso anterior como campos del modelo.
+
+5. Endpoints públicos del catálogo
+   → GET /products con paginación y filtro por categorySlug
+   → GET /products/:id
+   → GET /categories
+
+6. POST /checkout
+   → Validar que todos los productIds existen y están activos
+   → Calcular el total en el backend (nunca confiar en el precio del frontend)
+   → Crear la preferencia en MercadoPago con items[], back_urls y notification_url
+   → Devolver { init_point: "https://mp.com/..." }
+
+7. POST /webhooks/mercadopago
+   → Ver lógica completa en sección 4.3
+
+8. GET /download/:orderId/:productId
+   → Verificar que el orderId existe y contiene ese productId
+   → Generar signed URL con Supabase Storage (7 días de TTL)
+   → Redirigir con 302 al signed URL
+
+--------------------------------------------------------------------------------
+FASE 4 — Frontend: tienda pública
+Días 7-11 | Duración estimada: 4 días
+--------------------------------------------------------------------------------
+
+ORDEN DE DESARROLLO:
+
+1. Layout base: Header (logo + ícono de carrito con badge de cantidad), Footer
+
+2. Home
+   → Sección hero con nombre de la tienda y descripción
+   → Grilla de categorías (cards con imagen y nombre)
+   → Sección de últimos productos
+
+3. Página de categoría (/categoria/:slug)
+   → Llama a GET /products?categorySlug=:slug
+   → Grilla de product cards (imagen preview, título, precio, botón "Ver")
+
+4. Detalle de producto (/producto/:id)
+   → Imagen grande, título, descripción, precio formateado en ARS
+   → Botón "Agregar al carrito" → llama a addItem() del store de Zustand
+   → Feedback visual (toast o cambio de botón) al agregar
+
+5. Carrito (/carrito)
+   → Lista de items con imagen miniatura, nombre y precio
+   → Control de cantidad por item (+ / -)
+   → Botón de quitar item
+   → Total calculado en tiempo real
+   → Botón "Ir al checkout" (deshabilitado si el carrito está vacío)
+
+6. Checkout (/checkout)
+   → Resumen de items (readonly)
+   → Formulario: nombre completo + email (validado con Zod)
+   → Botón "Ir a pagar" → POST /checkout → redirigir a init_point
+   → Estado de loading mientras espera respuesta del backend
+
+7. Páginas de resultado
+   → /pago/exito: "¡Gracias! Revisá tu email para los links de descarga."
+   → /pago/error: "Hubo un problema. Podés intentarlo nuevamente."
+
+--------------------------------------------------------------------------------
+FASE 5 — Frontend: panel admin
+Días 11-14 | Duración estimada: 3 días
+--------------------------------------------------------------------------------
+
+ORDEN DE DESARROLLO:
+
+1. Login (/admin/login)
+   → Formulario email + contraseña
+   → POST /auth/login → guardar JWT en localStorage
+   → Redirigir a /admin/productos
+
+2. Componente <ProtectedRoute>
+   → Lee el JWT de localStorage
+   → Si no existe o expiró (catch del fetch con 401) → redirigir a /admin/login
+   → Wrappear todas las rutas /admin/* excepto /login
+
+3. Layout del admin
+   → Sidebar con links: Productos, Categorías, Órdenes
+   → Botón de cerrar sesión (borra el JWT de localStorage)
+
+4. Gestión de categorías (/admin/categorias)
+   → Tabla con nombre y slug
+   → Modal para crear y editar
+
+5. Listado de productos (/admin/productos)
+   → Tabla con: imagen miniatura, título, categoría, precio, estado (activo/inactivo)
+   → Botones: Editar, Activar/Desactivar, Eliminar (con confirmación)
+
+6. Formulario de producto (/admin/productos/nuevo y /admin/productos/:id)
+   → Upload de imagen: input file + preview antes de subir + POST /admin/upload/image
+   → Upload de archivo de venta: input file + nombre del archivo + POST /admin/upload/file
+   → Campos: título, descripción (textarea), precio (formateado en ARS), categoría (select)
+   → Submit: POST o PUT según si es creación o edición
+
+7. Historial de órdenes (/admin/ordenes)
+   → Tabla con: fecha, email del comprador, productos, total en ARS, estado de MP
+   → Ordenado por fecha descendente
+
+CONSIDERACIONES DE UX DEL PANEL:
+- El campo de precio debe formatearse automáticamente al escribir (ej: "1500" → "$1.500")
+- Los productos inactivos deben tener una insignia visual clara ("Inactivo") en la tabla
+- Las acciones destructivas deben pedir confirmación con un dialog
+- Mostrar feedback claro en cada operación: loading spinner, mensaje de éxito o error
+
+--------------------------------------------------------------------------------
+FASE 6 — Deploy, pruebas y lanzamiento
+Días 14-16 | Duración estimada: 2 días
+--------------------------------------------------------------------------------
+
+CHECKLIST DE DEPLOY:
+- Configurar todas las variables de entorno de producción en Railway y Vercel
+- Correr migraciones en producción: npx prisma migrate deploy
+- Configurar dominio custom del cliente en Vercel (si tiene)
+- Agregar la URL de producción del frontend en las back_urls de MercadoPago
+- Registrar la URL del webhook de producción en el panel de MercadoPago
+  (Cuenta MP → Tu negocio → Configuraciones → Webhooks)
+
+FLUJO DE PRUEBAS ANTES DE LANZAR:
+1. Crear un producto de $1 ARS desde el panel admin
+2. Agregar ese producto al carrito desde la tienda
+3. Hacer checkout con un email real
+4. Pagar usando las credenciales de sandbox de MercadoPago
+5. Verificar que el email de descarga llega a la casilla
+6. Verificar que el link de descarga funciona y sirve el archivo correcto
+7. Verificar que la orden aparece en el historial del panel admin
+8. Repetir con DOS productos en el carrito para probar el flujo multi-item
+9. Probar el flujo de error (cancelar el pago en MP)
+10. Una vez todo OK → cambiar MP_ACCESS_TOKEN de sandbox a producción
+
+
+================================================================================
+7. ESTIMACIÓN DE TIEMPOS
+================================================================================
+
+Fase 1 — Setup del proyecto          2 días    Días 1-2
+Fase 2 — Base de datos y modelos     1 día     Días 2-3
+Fase 3 — Backend: API REST           5 días    Días 3-7
+Fase 4 — Frontend: tienda pública    4 días    Días 7-11
+Fase 5 — Frontend: panel admin       3 días    Días 11-14
+Fase 6 — Deploy y pruebas            2 días    Días 14-16
+                                     --------
+TOTAL                                ~16 días hábiles
+
+
+================================================================================
+8. COSTOS DE INFRAESTRUCTURA
+================================================================================
+
+Vercel (frontend)       Hobby (free)                           Gratis
+Railway (backend)       Starter — $5 USD crédito/mes incluido  $0 a ~$5 USD/mes
+Supabase (DB+Storage)   Free — 500 MB DB, 1 GB Storage         Gratis
+Resend (emails)         Free — 3.000 emails/mes                Gratis
+MercadoPago             Comisión por transacción aprobada       ~3-6% por venta
+Dominio custom          Opcional — proveedor externo            Variable
+
+
+================================================================================
+9. FUNCIONALIDADES PARA VERSIONES FUTURAS (fuera del scope de v1)
+================================================================================
+
+El diseño actual permite agregar estas funcionalidades sin refactorizar:
+
+- Links de descarga con expiración configurable (ya modelado, solo ajustar
+  el TTL del signed URL de Supabase Storage).
+- Registro opcional de compradores para ver historial de sus compras.
+- Descuentos y cupones de promoción.
+- Estadísticas de ventas en el panel admin (ingresos por mes, productos más vendidos).
+- Múltiples admins con roles diferenciados.
+- Notificación por Telegram o email al admin cuando entra una venta nueva.
+- Carrito persistido en el servidor (para recuperar carritos abandonados).
+
+
+================================================================================
+FIN DEL DOCUMENTO
+Plan de Implementación v1.0 — Tienda Digital de Diseño Gráfico
+================================================================================

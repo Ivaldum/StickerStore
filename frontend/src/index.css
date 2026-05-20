@@ -1,0 +1,113 @@
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap");
+@import "tailwindcss";
+
+/* ─── Theme tokens ────────────────────────────────────────────────────────── */
+@theme {
+  --color-primary:   #e835c4;
+  --color-primary-dark: #c41ea8;
+  --color-bg:  #0f0f10;
+  --color-bg2: #18181b;
+  --color-bg3: #27272a;
+  --font-sans: "Outfit", system-ui, sans-serif;
+}
+
+/* ─── Base ───────────────────────────────────────────────────────────────── */
+@layer base {
+  body  { 
+    @apply bg-bg text-white antialiased min-h-screen selection:bg-primary/30 selection:text-white;
+    background-image: 
+      radial-gradient(circle at 15% 50%, rgba(232, 53, 196, 0.04), transparent 25%),
+      radial-gradient(circle at 85% 30%, rgba(147, 51, 234, 0.04), transparent 25%);
+  }
+  a     { @apply no-underline transition-colors; }
+  *     { @apply box-border; }
+}
+
+/* ─── Component classes (reutilizables en múltiples páginas) ─────────────── */
+@layer components {
+
+  /* Buttons */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-full
+           bg-gradient-to-r from-primary to-purple-600 text-white font-semibold text-sm
+           shadow-[0_4px_20px_rgba(232,53,196,0.3)]
+           transition-all duration-200
+           hover:opacity-90 hover:-translate-y-0.5
+           active:translate-y-0
+           disabled:opacity-50 disabled:pointer-events-none;
+  }
+  .btn-ghost {
+    @apply inline-flex items-center justify-center px-6 py-2.5 rounded-full
+           border border-white/10 text-zinc-400 font-semibold text-sm
+           transition-all duration-200
+           hover:border-zinc-500 hover:text-white hover:bg-bg3;
+  }
+  .btn-outline {
+    @apply inline-flex items-center justify-center px-5 py-2 rounded-full
+           border border-primary text-primary font-semibold text-sm
+           transition-all duration-200 hover:bg-primary/20;
+  }
+  .btn-sm {
+    @apply inline-flex items-center px-3 py-1.5 rounded-lg
+           bg-bg3 border border-white/10 text-zinc-400 text-xs font-medium
+           transition-all duration-200 hover:bg-bg2 hover:text-white;
+  }
+  .btn-sm-danger {
+    @apply inline-flex items-center px-3 py-1.5 rounded-lg
+           bg-bg3 border border-red-500/30 text-red-400 text-xs font-medium
+           transition-all duration-200 hover:bg-red-500/10;
+  }
+
+  /* Forms */
+  .form-input {
+    @apply w-full bg-bg3/50 backdrop-blur-md border border-white/5 rounded-xl px-4 py-3
+           text-white text-sm placeholder:text-zinc-500
+           shadow-inner shadow-black/20
+           transition-all duration-300
+           focus:outline-none focus:border-primary/50 focus:bg-bg3/80 focus:ring-4 focus:ring-primary/10
+           hover:border-white/10;
+  }
+  .form-label {
+    @apply block text-xs font-semibold text-zinc-400 uppercase tracking-wider mb-1.5;
+  }
+  .form-error { @apply text-xs text-red-400 mt-1; }
+  .form-hint  { @apply text-xs text-zinc-500 mt-1; }
+  .input-error { @apply border-red-500! ring-2 ring-red-500/20!; }
+
+  /* Alerts */
+  .alert-error {
+    @apply bg-red-500/10 border border-red-500/30 text-red-400
+           rounded-lg px-4 py-3 text-sm;
+  }
+
+  /* Badges */
+  .badge-active   { @apply inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-green-500/15 text-green-400; }
+  .badge-inactive { @apply inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-red-500/10 text-red-400; }
+
+  /* Skeleton */
+  .skeleton {
+    @apply rounded-2xl bg-bg3 animate-pulse;
+    background: linear-gradient(90deg, #27272a 25%, #18181b 50%, #27272a 75%);
+    background-size: 200% 100%;
+    animation: shimmer 1.5s infinite;
+  }
+  @keyframes shimmer {
+    from { background-position: 200% 0; }
+    to   { background-position: -200% 0; }
+  }
+
+  /* Empty state */
+  .empty-state { @apply text-center py-24 text-zinc-500 flex flex-col items-center justify-center gap-4; }
+
+  /* Page wrapper */
+  .page { @apply max-w-6xl mx-auto px-6 py-12 pb-24 min-h-[calc(100vh-200px)] animate-in fade-in duration-500; }
+
+  /* Premium Cards & Glassmorphism */
+  .glass-panel {
+    @apply bg-zinc-900/40 backdrop-blur-xl border border-white/[0.05] shadow-2xl shadow-black/40 rounded-3xl relative overflow-hidden;
+  }
+  .glass-panel::before {
+    content: '';
+    @apply absolute inset-0 bg-gradient-to-br from-white/[0.02] to-transparent pointer-events-none;
+  }
+}
